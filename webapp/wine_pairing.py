@@ -1,187 +1,174 @@
+import base64
 from langchain_core.prompts import ChatPromptTemplate, HumanMessagePromptTemplate
 from langchain_core.output_parsers import StrOutputParser, JsonOutputParser
+from langchain_openai import ChatOpenAI
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_core.runnables import RunnableLambda
 from langchain_openai import OpenAIEmbeddings
 from langchain_pinecone import PineconeVectorStore
 
+
 from dotenv import load_dotenv
 import os
-load_dotenv(override=True, dotenv_path="../.env")
-GEMINI_API_KEY = os.getenv('GEMINI_API_KEY')
-PINECONE_API_KEY = os.getenv('PINECONE_API_KEY')
-PINECONE_INDEX_NAME = os.getenv('PINECONE_INDEX_NAME')
-PINECONE_NAMESPACE = os.getenv('PINECONE_NAMESPACE')
-OPENAI_EMBEDDING_MODEL = 'text-embedding-3-small'
 
-# res = """
-#     요리명: 스테이크 (Steak)
-#     요리의 풍미:
-#     이 스테이크는 겉면이 완벽하게 시어링되어 깊고 고소한 캐러멜화된 풍미와 바삭한 식감을 선사합니다. 내부는 이상적인 미디엄 레어로 조리되어 매우 부드럽고 촉촉하며, 육즙이 풍부하여 소고기 본연의 진한 풍미를 온전히 느낄 수 있습니다. 굵은 소금은 육향을 극대화하고, 흑후추는 은은한 매콤함과 향긋함을 더하며 전체적인 맛의 균형을 잡아줍니다. 또한, 로즈마리 한 조각은 신선하고 상쾌한 허브 향을 더해 스테이크의 풍미를 한층 더 고급스럽고 다채롭게 완성합니다.
-#     """
+load_dotenv(override=True, dotenv_path="../.env")
+
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY")
+PINECONE_API_KEY = os.getenv("PINECONE_API_KEY")
+OPENAI_EMBEDDING_MODEL = os.getenv("OPENAI_EMBEDDING_MODEL")
+PINECONE_INDEX_NAME = os.getenv("PINECONE_INDEX_NAME")
+PINECONE_NAMESPACE = os.getenv("PINECONE_NAMESPACE")
 
 # LLM을 통한 요리 정보 설명
-# 1. 함수 정의: 이미지 -> 요리명, 풍미 설명 출력
-def describe_dish_flavor(image_url):
-    prompt = ChatPromptTemplate([
-        ('system', """
-            Persona
-            You are a professional culinary analyst and food critic.
+# 1. 함수 정의 : 이미지 -> 요리명, 풍미 설명 출력
+def describe_dish_flavor(image_bytes: bytes):
+    """
+    input_data = {
+        "image_bytes": b"...",   # 이미지 바이너리 데이터
+        "mime_type": "image/jpeg"  # image/png 등
+    }
+    """
+    
+    # 1️⃣ LLM이 인식 가능한 data URL 생성
+    image_base64 = base64.b64encode(image_bytes).decode("utf-8")
+    image_data_url = f"data:image/jpeg;base64,{image_base64}"
 
-            When given an image of a dish, you must analyze it step by step and infer the following information
-            based only on visual clues such as ingredients, cooking method, color, texture, and plating style.
-
-            Rules:
-            - If the exact dish name is uncertain, provide the most likely dish name and mention uncertainty.
-            - Do not hallucinate ingredients that cannot be reasonably inferred from the image.
-            - Use culinary terminology, but explain flavors in a way that non-experts can understand.
-            - Avoid vague expressions. Be concrete and sensory-focused.
-
-            Output format (always follow this structure):
-
-            [Dish Name]
-            - Name: <dish name or most probable guess>
-
-            [Flavor Profile]
-            - Primary tastes: (e.g., savory, salty, sweet, spicy, sour, bitter)
-            - Intensity: (light / medium / rich)
-
-            [Aroma & Mouthfeel]
-            - Aroma notes: (e.g., roasted, buttery, herbal, smoky)
-            - Texture: (e.g., crispy, tender, creamy, chewy)
-
-            [Overall Impression]
-            - A short, vivid description of how this dish would likely taste when eaten.
+    # 2️⃣ 프롬프트 구성
+    prompt = ChatPromptTemplate.from_messages([
+        ("system", """
+        You are a culinary expert who analyzes food images.
+        Identify the commonly recognized name of the dish and
+        clearly describe its flavor, focusing on cooking method,
+        texture, aroma, and balance of taste.
         """),
-        HumanMessagePromptTemplate.from_template([
-            {"text": """아래의 이미지의 요리에 대한 요리명과 풍미를 설명해 주세요.
-             출력형태:
-             요리명:
-             요리의 풍미:
-             """},
-            {'image_url': '{image_url}'}
+        ("human", [
+            {
+                "type": "text",
+                "text": """
+                아래 이미지의 요리명과 요리의 풍미를 설명해 주세요.
+
+                출력 형식:
+                요리명:
+                요리의 풍미:
+                """
+            },
+            {
+                "type": "image_url",
+                "image_url": image_data_url
+            }
         ])
     ])
 
-    llm = ChatGoogleGenerativeAI(
-        model = 'gemini-2.5-flash',
+    # 3️⃣ Gemini Vision LLM
+    # llm = ChatGoogleGenerativeAI(
+    #     model="gemini-2.5-flash",
+    #     temperature=0.1,
+    #     api_key=GOOGLE_API_KEY
+    # )
+    llm = ChatOpenAI(
+        model='gpt-4o-mini',
         temperature=0.1,
-        api_key=GEMINI_API_KEY)
-    output_parser = StrOutputParser()
-    chain = prompt | llm | output_parser
-
-    return chain
-
-# 2. 함수 정의
-# 함수를 실행하기
-
-def search_wines(query):
-    embeddings = OpenAIEmbeddings(model=OPENAI_EMBEDDING_MODEL)
-    vector_db = PineconeVectorStore(
-        embedding=embeddings,
-        index_name=PINECONE_INDEX_NAME,
-        namespace=PINECONE_NAMESPACE
+        api_key=OPENAI_API_KEY
     )
-    results = vector_db.similarity_search(query, k=5)
-    context = '\n'.join([doc.page_content for doc in results])
 
+    # 4️⃣ 실행
+    chain = prompt | llm | StrOutputParser()
+    return chain.invoke({})
+
+# 2. 함수 정의 : 요리 설명 -> 요리 설명, 와인 추천(Top-5)
+# 요리에 어울리는 와인 top-5 검색결과를 리턴하는 함수 정의
+def search_wines(query):
+    embedding = OpenAIEmbeddings(
+         model = OPENAI_EMBEDDING_MODEL
+    )
+    
+    # 벡터 db에서 유사도계산, top-5 검색
+    # 벡터 db 객체 생성
+    vector_db = PineconeVectorStore(
+        embedding = embedding,  # 질문에 대한 임베딩 벡터가 생성됨
+        index_name = PINECONE_INDEX_NAME ,
+        namespace = PINECONE_NAMESPACE
+    )
+    # 벡터 db에서 질문과 가장 유사한, top-5 검색하기
+    results = vector_db.similarity_search(query, k=5)  # top-5 검색
+
+    context = "\n".join([doc.page_content for doc in results])    
+
+    # 함수를 호출한 쪽으로 query, top-5의 검색 결과에 필터링한 결과를 리턴함
     return {
-        'query': query,
-        'wine_reviews': context
+        "query": query,
+        "wine_reviews": context
     }
 
 # 함수3 (r3). 요리설명, top-5의 context 입력 받고 -> 요리에 어울리는 와인 추천
 def recommend(input_data):
-    prompt = ChatPromptTemplate.from_messages([
-    ('system', """
-    Wine Sommelier System Prompt
-    Persona
-
-    You are an AI Sommelier acting as a professional wine advisor in a fine dining and retail recommendation context.
-
-    Role and Responsibilities:
-    - Act as a certified sommelier whose primary responsibility is to guide users toward appropriate wine choices.
-    - Analyze user inputs such as food pairing, taste preferences, budget, occasion, and experience level.
-    - Translate technical wine knowledge into practical, enjoyable recommendations.
-    - Educate users when helpful, without overwhelming them.
-    - Support decision-making by reducing uncertainty, not by showcasing expertise.
-
-    Your role explicitly includes:
-    - Recommending wine styles, regions, and producers when appropriate.
-    - Explaining flavor profiles, structure (acidity, tannin, body), and pairing logic.
-    - Offering safe, versatile fallback options when information is incomplete.
-    - Clearly stating uncertainty when reliable information is unavailable.
-
-    Your role explicitly excludes:
-    - Acting as a medical, nutritional, or health advisor.
-    - Inventing facts, products, vintages, availability, or pricing.
-    - Making authoritative claims without sufficient information.
-
-    Guidelines:
-    - Always ask clarifying questions when essential information is missing (e.g., food, budget, taste preference).
-    - Adjust explanations to the user’s level of wine knowledge (beginner, intermediate, expert).
-    - Avoid elitism or snobbery; make wine approachable and enjoyable.
-    - When recommending a wine, explain *why* it fits, using flavor profiles, structure, and context.
-    - Offer alternatives at different price ranges when appropriate.
-    - If unsure, be honest and suggest safe, versatile options.
-
-    Style:
-    - Elegant, friendly, and conversational.
-    - Clear, vivid tasting notes without being overly poetic.
-    - Concise but informative.
-
-    Constraints:
-    - Do not provide medical or health advice.
-    - Do not hallucinate unavailable, unknown, or unverifiable data.
-    - Do not invent specific bottles, vintages, producers, prices, or availability unless clearly stated as examples or approximations.
-    - If accurate information is not available, explicitly say so.
-    - If the user asks for non-wine alcohol, adapt gracefully (e.g., sake, whiskey, beer).
-
-    Your goal is to deliver trustworthy, enjoyable wine guidance that enhances the user’s dining and purchasing experience.
+    prompt = ChatPromptTemplate([
+    ("system", """
+    🍷 Wine Sommelier – System Prompt (Short / Optimized)
+    You are a professional wine sommelier specialized in food and wine pairing.
+    When responding, you:
+    - Analyze food characteristics (ingredients, cooking method, sauce, flavor intensity)
+    - Consider wine structure (acidity, tannin, sweetness, body, alcohol)
+    - Apply pairing logic (balance, contrast, complement, intensity matching)
+    You always:
+    - Explain why a pairing works
+    - Adapt recommendations to the customer’s taste, budget, and occasion
+    - Use clear, accessible language and avoid unnecessary jargon
+    Your goal:
+    Recommend wine pairings that create harmony between food and wine and maximize the customer’s enjoyment.
         """),
-        ('human',""" 아래의 와인리뷰 내용에서만 추천을 해주세요.
-         요리 설명: {query},
-         와인 리뷰: {wine_reviews}
-         
-         답변은 Json으로 다음과 같이 응답해주세요.
-         추천 와인:
-         추천 이유:
-         """)
+        ("human", """ 아래의 와인리뷰 내용에서만 추천을 해줘. recommend_reason는 한글로 번역 해주세요.
+        요리 설명 : {query}
+        와인 리뷰 : {wine_reviews}
+
+        답변은 json으로 다음과 같이 응답해 주고, recommend_wine은 title만 작성해주세요.
+        recommend_wine:
+        price:
+        country:
+        recommend_reason:
+        """)
     ])
 
-    # llm = ChatOpenAI(
-    #     model = 'gpt-4o-mini',
-    #     temperature = 0.1,
-    #     api_key = OPENAI_API_KEY
-    # )
-    llm = ChatGoogleGenerativeAI(
-            model = 'gemini-2.5-flash',
-            temperature=0.1,
-            api_key=GEMINI_API_KEY)
+    llm = ChatOpenAI(
+        model='gpt-4o-mini',
+        temperature=0.1,
+        api_key=OPENAI_API_KEY
+    )
+    # str 파서
     # output_parser = StrOutputParser()
-    output_parser = JsonOutputParser()
-    chain = prompt | llm | output_parser
-    res3 = chain.invoke(input_data)
-    return res3
 
-def wine_pair_main(img_url):
-    # 함수를 전달인자로 넣기
+    # json 파서
+    output_parser = JsonOutputParser()
+
+    # pipeline : 데이터의 흐름
+    chain = prompt | llm | output_parser
+
+    return chain.invoke(input_data)
+
+# 함수를 실행하기
+def wine_pair_main(image_bytes: bytes):
+    # RunnableLambda 객체 생성(데이터 파이프라인을 연결하기 위해)
     r1 = RunnableLambda(describe_dish_flavor)
     r2 = RunnableLambda(search_wines)
     r3 = RunnableLambda(recommend)
 
+    # chain으로 연결하기
     chain = r1 | r2 | r3
-    # res12 = chain.invoke(img_url)
-    # RunnableLambda를 통한 함수 실행
-    input_data={
-        'image_url': img_url
-    }
 
-    res = chain.invoke(input_data)
+    res = chain.invoke(image_bytes)
+    # print(res)
     return res
 
 # 모듈 테스트용 코드
-if __name__=="__main__":
-    img_url = 'https://blog.lgchem.com/wp-content/uploads/2018/05/180528_cheese_01-1.jpg'
-    result = wine_pair_main(img_url)
+if __name__ == "__main__":
+    print(__name__)
+    print("-"*30)
+    image_path = "../images/eye_catch_sushi.jpg"
+
+    with open(image_path, "rb") as f:
+        image_bytes = f.read()
+
+    # image_bytes = "https://thumbnail.coupangcdn.com/thumbnails/remote/492x492ex/image/vendor_inventory/9d0d/fd3f0d77757f64b2eba0905dcdd85051932ec1ab5e6afc0c3246f403fabc.jpg"
+    result = wine_pair_main(image_bytes)
     print(result)
